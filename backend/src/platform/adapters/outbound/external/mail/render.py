@@ -29,8 +29,11 @@ class JinjaMailRenderer:
             raise ValueError(f"The template does not render: {exc}") from exc
 
     def packaged(self, kind: MailTemplateKind, locale: str) -> tuple[str, str] | None:
-        path = TEMPLATES_DIR / f"{kind.value}.{locale}.html"
-        if not path.is_file():
+        # Picked from the files that are there, never opened by a composed
+        # path, so no locale can lead out of the folder.
+        name = f"{kind.value}.{locale}.html"
+        path = next((p for p in TEMPLATES_DIR.glob("*.html") if p.name == name), None)
+        if path is None:
             return None
         body = path.read_text(encoding="utf-8")
         match = _TITLE.search(body)
