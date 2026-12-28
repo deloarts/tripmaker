@@ -1,0 +1,177 @@
+# -------------------------------------------------------------
+# Tripmaker - development compose
+#
+# Two ways to use it (docs/DEVELOPMENT.md):
+#   * Host dev loop: start only the infrastructure,
+#       docker compose -f docker-compose.dev.yml --env-file .env.dev up postgres redis -d
+#     and run the backend and Vite on the host (make dev-backend, make dev-frontend).
+#   * Everything in containers: `up -d` builds the backend's dev stage with
+#     hot reload and serves the frontend from the Vite dev server.
+# Ark, the backup sidecar (--profile ark): `--profile ark up -d ark`, then
+# set the ARK_ lines of .env.dev.example. Without ARK_URL the backend runs
+# without backups. With the host dev loop Ark backs up the database only: it
+# cannot see the host's files folder or reach SeaweedFS through the host's address.
+# Every published port binds to DEV_BIND of .env.dev, an address of this
+# machine only (127.0.0.1 without it): the dev credentials are well known
+# and Redis has no password, so nothing here may be reachable from the LAN.
+# Running the stack on another machine needs an override file that publishes
+# the ports it wants elsewhere. The host ports differ from the services' usual ones, so this stack runs next to the dev stacks of other
+# projects on the same machine.
+# Redis data lives in ./.volumes (gitignored). Postgres uses the named volume
+# postgres18_data instead, because initdb must chmod its data directory, which
+# a bind mount on a Windows drive under WSL (/mnt/...) refuses.
+# -------------------------------------------------------------
+name: tripmaker-dev
+
+services:
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: docker/backend.Dockerfile
+      target: dev
+    restart: unless-stopped
+    env_file: .env.dev
+    environment:
+      # The dev env file points at the host for the host loop; inside the
+      # stack the services are reached by name.
+      DATABASE__URL: postgresql+psycopg://${POSTGRES_USER:-tripmaker}:${POSTGRES_PASSWORD:-tripmaker}@postgres:5432/${POSTGRES_DB:-tripmaker}
+      REDIS__URL: redis://redis:6379/0
+    volumes:
+      - ./backend/src:/app/src # hot reload
+      - ./backend/alembic:/app/alembic # migration changes reflected live
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:3001:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      uvicorn src.bootstrap.main:app --host 0.0.0.0 --port 3000 --reload
+      --timeout-graceful-shutdown 5
+    networks:
+      - internal
+      - external
+
+  frontend:
+    image: node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402
+    working_dir: /app
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
+    environment:
+      VITE_API_URL: http://localhost:3001
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:5175:5175"
+    depends_on:
+      - backend
+    networks:
+      - external
+
+  postgres:
+    image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    restart: unless-stopped
+    env_file: .env.dev
+    volumes:
+      # Postgres 18 keeps its data below /var/lib/postgresql/18/docker and
+      # declares /var/lib/postgresql as its volume.
+      - postgres18_data:/var/lib/postgresql
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:5435:5432" # local DB clients (DBeaver, psql)
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - internal
+
+  redis:
+    image: redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - ./.volumes/redis:/data
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:6381:6379" # redis-cli
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  # A local SMTP catcher. Point the mail settings at host 127.0.0.2 (DEV_BIND), port
+  # 1026 (`mailpit`, port 1025, when the backend runs in the stack), security
+  # none, and read the mail on http://127.0.0.2:8026.
+  mailpit:
+    image: axllent/mailpit:v1.27
+    restart: unless-stopped
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:8026:8025"
+      - "${DEV_BIND:-127.0.0.1}:1026:1025"
+    networks:
+      - internal
+
+  # The S3 service of the `s3` store for development (--profile seaweedfs).
+  # The host's dev backend reaches it on port 8334.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d
+    restart: unless-stopped
+    profiles: [ seaweedfs ]
+    command: mini -dir=/data -bucket=objects -s3.autoCreateBucket=false -admin.ui=false
+    environment:
+      AWS_ACCESS_KEY_ID: ${SEAWEEDFS_ACCESS_KEY:-tripmaker}
+      AWS_SECRET_ACCESS_KEY: ${SEAWEEDFS_SECRET_KEY:-tripmaker-dev-seaweedfs-secret}
+    volumes:
+      - seaweedfs_data:/data
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:8334:8333"
+    networks:
+      - internal
+
+  # Ark, the backup sidecar for development (--profile ark). The host's dev
+  # backend reaches it on port 8087.
+  ark:
+    image: ghcr.io/deloarts/ark:v0.1@sha256:900b822a25a61e26fff2ae65124c56556d3de3feab917ecb82524ebea25b6d81
+    restart: unless-stopped
+    profiles: [ ark ]
+    read_only: true
+    tmpfs: [ /tmp ]
+    cap_drop: [ ALL ]
+    security_opt: [ "no-new-privileges:true" ]
+    environment:
+      ARK_APP: tripmaker
+      ARK_TOKEN: ${ARK_TOKEN:-tripmaker-dev-ark-token-0123456789abcdef}
+      ARK_SECRET_KEY: ${ARK_SECRET_KEY:-tripmaker-dev-ark-secret-0123456789abcdef}
+      ARK_LOG_LEVEL: ${ARK_LOG_LEVEL:-INFO}
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-tripmaker}
+      PGUSER: ark_backup
+      PGPASSWORD: ${ARK_DB_PASSWORD:-tripmaker-dev-ark-db}
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:8087:8080"
+    volumes:
+      - ark_backups:/backups
+      - ark_state:/state
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+
+networks:
+  internal:
+  external:
+
+volumes:
+  postgres18_data:
+  frontend_node_modules:
+  seaweedfs_data:
+  ark_backups:
+  ark_state:

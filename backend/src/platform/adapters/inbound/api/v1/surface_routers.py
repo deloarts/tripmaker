@@ -1,0 +1,213 @@
+"""
+The small surfaces: the public info the login page reads, the web app
+manifest of the instance, the personal access token surface (/api/v1/pat)
+and the API key surface (/api/v1/key). The anonymous routes of shared trips
+are mounted on the public surface too.
+"""
+
+import hashlib
+import json
+
+from fastapi import APIRouter
+from fastapi import Depends
+from fastapi import Header
+from fastapi import Query
+from fastapi import Response
+from fastapi import status
+from fastapi.responses import JSONResponse
+
+from src.platform.adapters.inbound.api.auth_deps import get_api_key_user
+from src.platform.adapters.inbound.api.auth_deps import get_pat_user
+from src.platform.adapters.inbound.api.deps import Platform
+from src.platform.adapters.inbound.api.deps import get_manage_files
+from src.platform.adapters.inbound.api.deps import get_platform
+from src.platform.adapters.inbound.api.download_headers import build_download_headers
+from src.platform.adapters.inbound.api.download_headers import etag_matches
+from src.platform.adapters.inbound.api.download_headers import file_stream_response
+from src.platform.adapters.inbound.api.schemas.misc_schema import VersionResponse
+from src.platform.adapters.inbound.api.schemas.settings_schema import FeatureSettingsSchema
+from src.platform.adapters.inbound.api.schemas.settings_schema import PublicBannerResponse
+from src.platform.adapters.inbound.api.schemas.settings_schema import PublicInfoResponse
+from src.platform.adapters.inbound.api.schemas.settings_schema import PublicMaintenanceResponse
+from src.platform.adapters.inbound.api.schemas.settings_schema import WebAppIconResponse
+from src.platform.adapters.inbound.api.schemas.settings_schema import WebAppManifestResponse
+from src.platform.adapters.inbound.api.schemas.user_schema import UserSummaryResponse
+from src.platform.application.use_cases.files.manage_files import ManageFiles
+from src.platform.const import VERSION
+from src.platform.domain.entities.legal import LegalKind
+from src.platform.domain.entities.user import User
+from src.platform.domain.exceptions import StoredFileNotFoundError
+from src.platform.domain.services.banner_rules import banner_is_active
+from src.platform.domain.services.banner_rules import banner_message
+from src.platform.domain.services.maintenance_rules import maintenance_message
+from src.platform.domain.value_objects.language import Language
+from src.shared_kernel.domain.services.clock import now_utc
+
+public_router = APIRouter(tags=["public"])
+pat_router = APIRouter(tags=["pat"])
+key_router = APIRouter(tags=["key"])
+
+
+@public_router.get("/info", response_model=PublicInfoResponse)
+async def public_info(
+    locale: Language = Query(Language.EN_GB),
+    p: Platform = Depends(get_platform),
+) -> PublicInfoResponse:
+    general = await p.settings.get_general()
+    maintenance = await p.settings.get_maintenance()
+    features = await p.settings.get_features()
+    return PublicInfoResponse(
+        instance_name=general.instance_name,
+        default_language=general.default_language,
+        version=VERSION,
+        accent_color=general.accent_color,
+        login_background_key=(
+            hashlib.sha256(general.login_background_file_id.encode()).hexdigest()[:12]
+            if general.login_background_file_id
+            else None
+        ),
+        unit_system=general.unit_system,
+        date_format=general.date_format,
+        time_format=general.time_format,
+        first_day_of_week=general.first_day_of_week,
+        maintenance=PublicMaintenanceResponse(
+            enabled=maintenance.enabled,
+            message=maintenance_message(maintenance, locale.value) if maintenance.enabled else None,
+            since=maintenance.since,
+        ),
+        features=FeatureSettingsSchema(
+            agents=features.agents,
+            webhooks=features.webhooks,
+            public_links=features.public_links,
+        ),
+        imprint_published=await p.legal.current(LegalKind.IMPRINT) is not None,
+        privacy_statement_published=await p.legal.current(LegalKind.PRIVACY) is not None,
+    )
+
+
+# The frontend's default accent (the 500 shade of its "road" palette),
+# for an instance without its own accent.
+_DEFAULT_THEME_COLOR = "#17705f"
+# The background of the app icon's tile. Android builds the launch screen from this
+# colour with the icon on it, so the two read as one surface.
+_SPLASH_BACKGROUND = "#f4ebdd"
+_MANIFEST_ICONS = (
+    WebAppIconResponse(src="/icons/icon-192.png", sizes="192x192", type="image/png", purpose="any"),
+    WebAppIconResponse(src="/icons/icon-512.png", sizes="512x512", type="image/png", purpose="any"),
+    WebAppIconResponse(
+        src="/icons/icon-maskable-512.png", sizes="512x512", type="image/png", purpose="maskable"
+    ),
+)
+
+
+class _ManifestJSONResponse(JSONResponse):
+    media_type = "application/manifest+json"
+
+
+@public_router.get(
+    "/manifest.webmanifest",
+    response_model=WebAppManifestResponse,
+    response_class=_ManifestJSONResponse,
+)
+async def public_manifest(p: Platform = Depends(get_platform)) -> _ManifestJSONResponse:
+    """The web app manifest, so the instance installs under its own name, in
+    its default language and with its accent colour. index.html links it
+    here, below /api, so it needs no route of its own in front of the app.
+    Browsers fetch it without credentials, so it must stay public."""
+    general = await p.settings.get_general()
+    language = general.default_language.value
+    manifest = WebAppManifestResponse(
+        id="/",
+        name=general.instance_name,
+        short_name=general.instance_name,
+        lang=language,
+        dir="ltr",
+        start_url="/",
+        scope="/",
+        display="standalone",
+        theme_color=general.accent_color or _DEFAULT_THEME_COLOR,
+        background_color=_SPLASH_BACKGROUND,
+        icons=list(_MANIFEST_ICONS),
+    )
+    return _ManifestJSONResponse(
+        manifest.model_dump(), headers={"Cache-Control": "public, max-age=300"}
+    )
+
+
+@public_router.get("/banner", response_model=PublicBannerResponse | None)
+async def public_banner(
+    locale: Language = Query(Language.EN_GB),
+    p: Platform = Depends(get_platform),
+) -> PublicBannerResponse | None:
+    """The active banner, or null. Public, since the login page shows it."""
+    banner = await p.settings.get_banner()
+    if not banner_is_active(banner, now_utc()):
+        return None
+    message = banner_message(banner, locale.value)
+    served = next((k for k, v in banner.messages.items() if v.strip() == message), locale.value)
+    fingerprint = json.dumps(
+        [banner.severity.value, sorted(banner.messages.items()), str(banner.starts_at)]
+    )
+    return PublicBannerResponse(
+        severity=banner.severity,
+        message=message,
+        locale=served,
+        dismissible=banner.dismissible,
+        ends_at=banner.ends_at,
+        key=hashlib.sha256(fingerprint.encode()).hexdigest()[:16],
+    )
+
+
+_BRANDING_RESPONSES: dict[int | str, dict[str, object]] = {
+    200: {"content": {"image/webp": {}}},
+    304: {},
+    404: {},
+}
+
+
+@public_router.get(
+    "/branding/login-background", response_class=Response, responses=_BRANDING_RESPONSES
+)
+async def public_login_background(
+    if_none_match: str | None = Header(default=None),
+    p: Platform = Depends(get_platform),
+    files: ManageFiles = Depends(get_manage_files),
+) -> Response:
+    """The background photo of the sign-in screens, without a session, since
+    nobody is signed in there. Only the file the general settings name is
+    served here."""
+    general = await p.settings.get_general()
+    if general.login_background_file_id is None:
+        raise StoredFileNotFoundError("No login background is set.")
+    return await _branding_image(general.login_background_file_id, if_none_match, files)
+
+
+async def _branding_image(
+    public_id: str, if_none_match: str | None, files: ManageFiles
+) -> Response:
+    """Serves a branding image in full size, answering a matching ETag with
+    304."""
+    stored = await files.get(public_id)
+    etag = files.etag_of(stored, thumbnail=False)
+    headers = build_download_headers(
+        stored.file_name, content_type=stored.content_type, etag=etag, disposition="inline"
+    )
+    if etag_matches(if_none_match, etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+    content = await files.content(stored, thumbnail=False)
+    return file_stream_response(content.chunks, content_type=content.content_type, headers=headers)
+
+
+@pat_router.get("/version", response_model=VersionResponse)
+async def pat_version(_user: User = Depends(get_pat_user)) -> VersionResponse:
+    return VersionResponse(version=VERSION)
+
+
+@pat_router.get("/users/me", response_model=UserSummaryResponse)
+async def pat_me(user: User = Depends(get_pat_user)) -> UserSummaryResponse:
+    return UserSummaryResponse(id=user.public_id, display_name=user.display_name)
+
+
+@key_router.get("/whoami", response_model=UserSummaryResponse)
+async def key_whoami(user: User = Depends(get_api_key_user)) -> UserSummaryResponse:
+    return UserSummaryResponse(id=user.public_id, display_name=user.display_name)
