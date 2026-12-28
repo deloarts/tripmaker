@@ -13,6 +13,7 @@ file, which sets it again on every start, so change it there.
 """
 
 import argparse
+import os
 import re
 import secrets
 import sys
@@ -59,8 +60,12 @@ def main() -> int:
         if count != 1:
             print(f"{key} not found exactly once in .env.example", file=sys.stderr)
             return 1
-    out.write_text(text, encoding="utf-8")
-    out.chmod(0o600)
+    # Closed to other users before the first secret is in it, also when it
+    # replaces a file that was open to them.
+    with open(os.open(out, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as file:
+        os.fchmod(file.fileno(), 0o600)
+        file.truncate()
+        file.write(text)
     print(f"Wrote {out}. The system account signs in as 'system' with: {admin_password}")
     print(
         "Keep SECURITY__ENCRYPTION_KEY and the ARK_ keys safe apart from the backups; "

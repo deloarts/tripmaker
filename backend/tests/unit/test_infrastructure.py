@@ -9,10 +9,12 @@ import pytest
 from PIL import Image
 
 from src.platform.adapters.outbound.external.login_attempts import InMemoryLoginAttemptTracker
+from src.platform.adapters.outbound.external.mail.render import JinjaMailRenderer
 from src.platform.adapters.outbound.external.pillow_image_processor import PillowImageProcessor
 from src.platform.adapters.outbound.external.replay_guard import InMemoryReplayGuard
 from src.platform.domain.exceptions import FileTypeNotAcceptedError
 from src.platform.domain.value_objects import token_scope
+from src.platform.domain.value_objects.mail import MailTemplateKind
 from src.platform.infrastructure.config.settings import cfg
 from src.platform.infrastructure.security import secret_box
 from src.platform.infrastructure.security.hashing import BcryptPasswordHasher
@@ -151,3 +153,12 @@ def test_undecryptable_column_value_loads_as_unset() -> None:
     assert stored is not None and stored.startswith(secret_box.ENCRYPTED_PREFIX)
     assert column.process_result_value(stored, None) == "secret"  # type: ignore[arg-type]
     assert column.process_result_value("enc:v1:garbage", None) is None  # type: ignore[arg-type]
+
+
+def test_packaged_mail_templates_are_only_found_by_name() -> None:
+    renderer = JinjaMailRenderer()
+    found = renderer.packaged(MailTemplateKind.TEST_MAIL, "en-GB")
+    assert found is not None and found[0] and "<title>" in found[1]
+    assert renderer.packaged(MailTemplateKind.TEST_MAIL, "xx") is None
+    # A path that leads back to the same file is no name of a template.
+    assert renderer.packaged(MailTemplateKind.TEST_MAIL, "x/../test_mail.en-GB") is None

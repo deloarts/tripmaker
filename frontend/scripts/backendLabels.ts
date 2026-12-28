@@ -102,7 +102,7 @@ export const enumProblems: string[] = [
 /** Every key that needs a text because the backend, or the item form, has a value for it. */
 export const labelKeys: string[] = [
   ...Object.entries(LABELS).flatMap(([name, patterns]) =>
-    valuesOf(name).flatMap((value) => patterns.map((pattern) => pattern.replace('*', value))),
+    valuesOf(name).flatMap((value) => patterns.map((pattern) => pattern.replaceAll('*', value))),
   ),
   ...Object.values(SUBTYPES).flatMap((types) => types.map((type) => `trips.item.subtypes.${type}`)),
   ...Object.values(DETAIL_FIELDS).flatMap((fields) => fields.map(({ key }) => `trips.item.fields.${key}`)),
