@@ -1,0 +1,177 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+
+import TopoBackdrop from '@/app/layouts/TopoBackdrop.vue'
+import { signInBackdropShown } from '@/core/boot/introScreen'
+import { usePublicInfoStore } from '@/core/stores/publicInfoStore'
+
+const publicInfo = usePublicInfoStore()
+
+// The photo an administrator set in the General tab. Its key is part of the URL,
+// so a new photo is fetched at once instead of waiting out the cached old one.
+const backgroundUrl = computed(() => {
+  const key = publicInfo.info?.login_background_key
+  return key ? `${import.meta.env.VITE_API_URL ?? ''}/api/v1/public/branding/login-background?v=${key}` : null
+})
+const loaded = ref(false)
+watch(backgroundUrl, () => {
+  loaded.value = false
+})
+</script>
+
+<template>
+  <div class="auth-layout">
+    <div class="auth-scene" :class="{ shown: signInBackdropShown }">
+      <template v-if="!backgroundUrl">
+        <div class="auth-glow" />
+        <TopoBackdrop />
+      </template>
+      <div v-else class="auth-photo" :class="{ loaded }">
+        <img :src="backgroundUrl" alt="" @load="loaded = true" />
+      </div>
+    </div>
+    <RouterView />
+  </div>
+</template>
+
+<style scoped lang="scss">
+// The sign-in screens are dark in every theme, so they carry their own
+// palette. The views and steps rendered inside the layout inherit it.
+.auth-layout {
+  --auth-backdrop: #07100e;
+  --auth-glow-a: rgb(23 112 95 / 35%);
+  --auth-glow-b: rgb(119 195 177 / 12%);
+  --auth-glow: radial-gradient(circle at 30% 70%, var(--auth-glow-a), transparent 45%);
+  --auth-glow-far: radial-gradient(circle at 70% 30%, var(--auth-glow-b), transparent 40%);
+  --auth-photo-shade:
+    radial-gradient(ellipse at center, rgb(6 14 12 / 45%), rgb(6 14 12 / 25%) 60%, rgb(6 14 12 / 70%));
+  --auth-card: rgb(8 18 16 / 88%);
+  --auth-ink: #fff;
+  --auth-text-strong: rgb(255 255 255 / 90%);
+  --auth-text: rgb(255 255 255 / 65%);
+  --auth-text-muted: rgb(255 255 255 / 48%);
+  --auth-text-faint: rgb(255 255 255 / 35%);
+  --auth-field: rgb(255 255 255 / 4%);
+  --auth-field-hover: rgb(255 255 255 / 6%);
+  --auth-line: rgb(255 255 255 / 8%);
+  --auth-sheen: rgb(255 255 255 / 13%);
+  --auth-accent: #17705f;
+  --auth-accent-hover: #1c8370;
+  --auth-accent-active: #115c4f;
+  --auth-contour: rgb(119 195 177 / 14%);
+  --auth-contour-index: rgb(119 195 177 / 28%);
+  --auth-accent-text: rgb(119 195 177 / 90%);
+  --auth-focus-fill: rgb(23 112 95 / 8%);
+  --auth-hover-border: rgb(69 166 146 / 30%);
+  --auth-focus-border: rgb(119 195 177 / 70%);
+  --auth-focus-glow: 0 0 0 3px rgb(23 112 95 / 14%), 0 0 18px rgb(23 112 95 / 18%);
+  --auth-card-shadow:
+    0 0 0 1px rgb(23 112 95 / 14%), inset 0 1px 0 rgb(255 255 255 / 6%), 0 12px 80px rgb(0 0 0 / 80%),
+    0 0 100px rgb(23 112 95 / 10%);
+  --auth-submit-shadow: 0 2px 18px rgb(23 112 95 / 30%);
+  --auth-submit-shadow-hover: 0 4px 28px rgb(69 166 146 / 45%);
+
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--auth-backdrop);
+  overflow: auto;
+}
+
+// Everything behind the card. On a fresh page load it comes in once the card
+// has opened from the loading screen, which has the same plain background.
+.auth-scene {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 2s ease;
+  pointer-events: none;
+
+  &.shown {
+    opacity: 1;
+  }
+}
+
+// A slow green glow behind the drawing, like light over a valley. Its two
+// spots drift on their own rhythms, slowly growing, shrinking and moving
+// closer together and apart; the movement is kept faint on purpose.
+.auth-glow {
+  position: absolute;
+  inset: -20%;
+  background: var(--auth-glow);
+  animation: drift 26s ease-in-out infinite alternate;
+  pointer-events: none;
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--auth-glow-far);
+    animation: drift-far 37s ease-in-out -11s infinite alternate;
+  }
+}
+
+// The background photo starts black and fades in only once it has loaded, so a
+// slow connection never shows it arriving line by line. The shade keeps the
+// card readable over a bright picture.
+.auth-photo {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 1.8s ease-out;
+  pointer-events: none;
+
+  &.loaded {
+    opacity: 1;
+  }
+
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--auth-photo-shade);
+  }
+}
+
+@keyframes drift {
+  from {
+    transform: translate3d(-3%, 2%, 0) scale(1);
+  }
+
+  to {
+    transform: translate3d(3%, -2%, 0) scale(1.08);
+  }
+}
+
+// Moves against the near spot, so the two drift apart and back together.
+@keyframes drift-far {
+  from {
+    transform: translate3d(-3%, 2%, 0) scale(0.95);
+  }
+
+  to {
+    transform: translate3d(3%, -3%, 0) scale(1.06);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auth-glow,
+  .auth-glow::after {
+    animation: none;
+  }
+
+  .auth-scene,
+  .auth-photo {
+    transition: none;
+  }
+}
+</style>

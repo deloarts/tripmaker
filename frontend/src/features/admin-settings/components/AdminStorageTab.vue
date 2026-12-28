@@ -1,0 +1,86 @@
+<script setup lang="ts">
+/**
+ * Where the data lives and how big it is: the database and its largest
+ * tables, the stored files by kind, the stores with the storage switch, and
+ * the backups through Ark, the backup sidecar.
+ */
+import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+
+import { localeTag } from '@/core/utils/dates'
+import { getStorageStatus, type StorageStatus } from '@/features/admin-settings/api/system'
+import { formatBytes } from '@/features/admin-settings/format'
+import BackupSection from '@/features/admin-settings/components/BackupSection.vue'
+import StorageSwitchSection from '@/features/admin-settings/components/StorageSwitchSection.vue'
+import { useAppToast } from '@/core/composables/useAppToast'
+
+const { t, te, locale } = useI18n()
+const toast = useAppToast()
+const storage = ref<StorageStatus | null>(null)
+const loading = ref(false)
+const tag = computed(() => localeTag(locale.value))
+// Holds a line until the first readings arrive.
+const BLANK = '\u00a0'
+
+async function load() {
+  loading.value = true
+  try {
+    storage.value = await getStorageStatus()
+  } catch (err) {
+    toast.error(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(() => void load())
+</script>
+
+<template>
+  <div class="settings-tab">
+    <div class="section-head">
+      <h2 class="panel-title">{{ t('adminArea.storage.title') }}</h2>
+      <div class="section-actions">
+        <Button :label="t('adminArea.refresh')" icon="mdi mdi-refresh" text :loading="loading" @click="load" />
+      </div>
+    </div>
+    <template v-if="storage">
+      <Message v-for="warning in storage.warnings" :key="warning" severity="warn" :closable="false">
+        {{ te(`adminArea.storage.warnings.${warning}`) ? t(`adminArea.storage.warnings.${warning}`) : warning }}
+      </Message>
+    </template>
+    <section class="reading-block">
+      <h3 class="panel-title">{{ t('adminArea.storage.database') }}</h3>
+      <p>
+        {{ storage ? `${storage.database.dialect} | ${formatBytes(storage.database.size_bytes, tag)}` : BLANK }}
+      </p>
+      <ul class="reading-rows">
+        <li v-for="table in storage?.database.largest_tables ?? []" :key="table.name" class="reading-row">
+          <code>{{ table.name }}</code>
+          <span>{{ formatBytes(table.bytes, tag) }}</span>
+        </li>
+      </ul>
+    </section>
+    <section class="reading-block">
+      <h3 class="panel-title">{{ t('adminArea.storage.files') }}</h3>
+      <p>
+        <template v-if="storage">
+          {{ t('adminArea.storage.fileSummary', { count: storage.files.count }, storage.files.count) }} |
+          {{ formatBytes(storage.files.original_bytes, tag) }}
+          <small class="text-muted">
+            ({{ t('adminArea.storage.thumbnails', { size: formatBytes(storage.files.thumbnail_bytes, tag) }) }})
+          </small>
+        </template>
+        <template v-else>{{ BLANK }}</template>
+      </p>
+      <ul class="reading-rows">
+        <li v-for="kind in storage?.files.by_kind ?? []" :key="kind.kind" class="reading-row">
+          <span>{{ kind.kind }}</span>
+          <span>{{ kind.count }} | {{ formatBytes(kind.bytes, tag) }}</span>
+        </li>
+      </ul>
+    </section>
+    <StorageSwitchSection @changed="load" />
+    <BackupSection />
+  </div>
+</template>

@@ -1,0 +1,212 @@
+"""The rules behind the admin area: webhook signing, retries and targets,
+storage warnings, the banner, notice texts and the storage boot checks."""
+
+import base64
+import hashlib
+import hmac
+from collections.abc import Sequence
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+
+import pytest
+
+from src.platform.adapters.outbound.external.webhook.httpx_sender import sign_payload
+from src.platform.adapters.outbound.external.webhook.target_guard import WebhookTargetGuard
+from src.platform.domain.entities.notice import Notice
+from src.platform.domain.entities.notice import NoticeText
+from src.platform.domain.entities.settings import BannerSettings
+from src.platform.domain.exceptions import InvalidInputError
+from src.platform.domain.exceptions import InvalidSettingsError
+from src.platform.domain.exceptions import InvalidWebhookConfigurationError
+from src.platform.domain.services import notice_rules
+from src.platform.domain.services.banner_rules import banner_is_active
+from src.platform.domain.services.banner_rules import banner_message
+from src.platform.domain.services.notice_rules import notice_text
+from src.platform.domain.services.notice_rules import validate_notice_texts
+from src.platform.domain.services.settings_rules import validate_banner
+from src.platform.domain.services.storage_rules import storage_warnings
+from src.platform.domain.services.webhook_rules import MAX_ATTEMPTS
+from src.platform.domain.services.webhook_rules import new_webhook_secret
+from src.platform.domain.services.webhook_rules import next_attempt_after
+from src.platform.domain.value_objects.storage_warning import StorageWarning
+from src.platform.domain.value_objects.webhook_event import WebhookEventType
+from src.platform.domain.value_objects.webhook_event import is_webhook_event
+from src.platform.domain.value_objects.webhook_event import register_webhook_event
+from src.platform.infrastructure.config.boot_guard import storage_problems
+from src.platform.infrastructure.config.settings import Settings
+
+NOW = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
+
+
+# -- Webhooks ----------------------------------------------------------
+
+
+def test_signature_follows_standard_webhooks() -> None:
+    secret = new_webhook_secret()
+    assert secret.startswith("whsec_")
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    expected = base64.b64encode(
+        hmac.new(key, b"msg_1.1700000000.{}", hashlib.sha256).digest()
+    ).decode()
+    assert sign_payload(secret, "msg_1", 1700000000, "{}") == f"v1,{expected}"
+
+
+def test_malformed_secret_is_refused() -> None:
+    with pytest.raises(ValueError):
+        sign_payload("whsec_not base64!", "id", 1, "{}")
+
+
+def test_retries_back_off_and_end() -> None:
+    first = next_attempt_after(1, NOW)
+    second = next_attempt_after(2, NOW)
+    assert first is not None and second is not None
+    assert NOW < first < second
+    assert next_attempt_after(MAX_ATTEMPTS, NOW) is None
+
+
+def test_catalogue_takes_new_events_once() -> None:
+    event = WebhookEventType("test.thing", "A test event.")
+    register_webhook_event(event)
+    register_webhook_event(event)
+    assert is_webhook_event("test.thing")
+    with pytest.raises(ValueError):
+        register_webhook_event(WebhookEventType("test.thing", "Something else."))
+
+
+def _guard(addresses: Sequence[str]) -> WebhookTargetGuard:
+    async def resolve(_host: str, _port: int) -> Sequence[str]:
+        return addresses
+
+    return WebhookTargetGuard(resolver=resolve)
+
+
+async def test_guard_accepts_public_and_private_hosts() -> None:
+    await _guard(["93.184.216.34"]).check("https://hooks.example.com/x", allow_private=False)
+    await _guard(["192.168.1.20"]).check("http://homeassistant.lan/hook", allow_private=True)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://localhost/hook",
+        "http://backend:3000/hook",
+        "http://seaweedfs:8333/objects",
+        "http://127.0.0.1/hook",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::1]/hook",
+        "ftp://hooks.example.com/hook",
+        "https://user:pass@hooks.example.com/hook",
+    ],
+)
+async def test_guard_refuses_the_instance_itself(url: str) -> None:
+    with pytest.raises(InvalidWebhookConfigurationError):
+        await _guard(["93.184.216.34"]).check(url, allow_private=True)
+
+
+async def test_guard_refuses_private_targets_when_switched_off() -> None:
+    with pytest.raises(InvalidWebhookConfigurationError):
+        await _guard(["10.0.0.5"]).check("http://nas.lan/hook", allow_private=False)
+
+
+async def test_guard_checks_every_resolved_address() -> None:
+    with pytest.raises(InvalidWebhookConfigurationError):
+        await _guard(["93.184.216.34", "127.0.0.1"]).check(
+            "https://sneaky.example.com", allow_private=True
+        )
+
+
+# -- Storage -----------------------------------------------------------
+
+
+def test_the_database_store_earns_no_warning() -> None:
+    assert storage_warnings(provider="postgres", endpoint_url=None) == []
+
+
+def test_the_local_store_is_on_the_database_host() -> None:
+    warnings = storage_warnings(provider="local", endpoint_url=None)
+    assert warnings == [StorageWarning.FILES_ON_DATABASE_HOST]
+
+
+def test_bundled_seaweedfs_is_on_the_database_host_but_a_remote_one_is_not() -> None:
+    bundled = storage_warnings(provider="s3", endpoint_url="http://seaweedfs:8333")
+    remote = storage_warnings(provider="s3", endpoint_url="https://s3.example.com")
+    assert bundled == [StorageWarning.FILES_ON_DATABASE_HOST]
+    assert remote == []
+
+
+def _settings(**storage: object) -> Settings:
+    return Settings(
+        debug=False,
+        security={"secret_key": "x" * 40, "encryption_key": "y" * 40},
+        database={"url": "sqlite://"},
+        redis={"url": "redis://localhost"},
+        init={"full_name": "A", "mail": "a@example.com", "password": "pw"},
+        storage=storage,
+    )
+
+
+def test_boot_guard_wants_the_s3_settings_complete_or_absent() -> None:
+    assert storage_problems(_settings()) == []
+    found = storage_problems(_settings(endpoint_url="http://seaweedfs:8333"))
+    assert any("set together" in p for p in found)
+    complete = storage_problems(
+        _settings(
+            endpoint_url="http://seaweedfs:8333",
+            access_key="tripmaker",
+            secret_key="a-long-enough-secret-value",
+        )
+    )
+    assert complete == []
+    sample = storage_problems(
+        _settings(
+            endpoint_url="http://seaweedfs:8333",
+            access_key="tripmaker",
+            secret_key="<seaweedfs-secret-key-change-me>",
+        )
+    )
+    assert any("sample value" in p for p in sample)
+
+
+def test_the_old_name_of_the_s3_store_still_seeds_it() -> None:
+    assert _settings(provider="seaweedfs").storage.provider == "s3"
+
+
+# -- Banner and notices ------------------------------------------------
+
+
+def test_banner_is_active_only_inside_its_window() -> None:
+    banner = BannerSettings(
+        enabled=True,
+        messages={"en-GB": "Maintenance tonight", "fr-FR": "Heute Abend Wartung"},
+        starts_at=NOW - timedelta(hours=1),
+        ends_at=NOW + timedelta(hours=1),
+    )
+    assert banner_is_active(banner, NOW)
+    assert not banner_is_active(banner, NOW + timedelta(hours=2))
+    assert not banner_is_active(BannerSettings(enabled=True, messages={}), NOW)
+    assert banner_message(banner, "fr-FR") == "Heute Abend Wartung"
+    only_german = BannerSettings(enabled=True, messages={"fr-FR": "Nur Deutsch"})
+    assert banner_message(only_german, "en-GB") == "Nur Deutsch"
+
+
+def test_banner_needs_a_message_and_an_order() -> None:
+    with pytest.raises(InvalidSettingsError):
+        validate_banner(BannerSettings(enabled=True, messages={}))
+    with pytest.raises(InvalidSettingsError):
+        validate_banner(
+            BannerSettings(enabled=False, messages={"en-GB": "x"}, starts_at=NOW, ends_at=NOW)
+        )
+
+
+def test_notice_texts_drop_blank_locales_and_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only one language ships, so the test adds a second one.
+    monkeypatch.setattr(notice_rules, "CONTENT_LOCALES", {"en-GB", "fr-FR"})
+    texts = validate_notice_texts(
+        {"en-GB": NoticeText("New", "Hello"), "fr-FR": NoticeText(" ", " ")}
+    )
+    assert set(texts) == {"en-GB"}
+    notice = Notice(texts=texts, created=NOW, changed=NOW)
+    assert notice_text(notice, "fr-FR") == ("en-GB", NoticeText("New", "Hello"))
+    with pytest.raises(InvalidInputError):
+        validate_notice_texts({"en-GB": NoticeText("", "Body without title")})
