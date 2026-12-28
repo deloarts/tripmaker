@@ -8,8 +8,8 @@ import Components from 'unplugin-vue-components/vite'
 import { PrimeVueResolver } from '@openvue/auto-import-resolver'
 import { VitePWA } from 'vite-plugin-pwa'
 
-import { DEFAULT_INSTANCE_NAME } from './src/core/config/instance'
-import { LOCALES } from './src/core/i18n/locales'
+import { DEFAULT_INSTANCE_NAME } from './src/core/config/instance.ts'
+import { LOCALES } from './src/core/i18n/locales.ts'
 
 /** The licences of everything the build contains, served as a plain text file. */
 const LICENCES = 'third-party-licenses.txt'
