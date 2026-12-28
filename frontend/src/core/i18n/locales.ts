@@ -11,9 +11,9 @@
 import { shallowReactive } from 'vue'
 
 import type { Schemas } from '../api/generated'
-import enGB from './locales/en-GB'
+import enGB from './locales/en-GB.ts'
 import type { Messages } from './messages'
-import enGBOpenVue from './openvue/en-GB'
+import enGBOpenVue from './openvue/en-GB.ts'
 import type { OpenVueTexts } from './openvueTexts'
 
 /** A language as the backend stores it. */
