@@ -8,6 +8,11 @@ The project starts from Cuisine 0.5.1 as its baseline. Changes made before that 
 
 ## [Unreleased]
 
+### Fixed
+
+- Setting up a passkey offers a fixed list of key algorithms again, instead of the changed default of the WebAuthn library.
+- A script or style that is missing for a moment during a deploy is no longer remembered as missing for a year by browsers and CDNs.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

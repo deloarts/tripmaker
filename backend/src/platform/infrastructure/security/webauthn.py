@@ -20,6 +20,7 @@ from webauthn import verify_registration_response
 from webauthn.helpers import base64url_to_bytes
 from webauthn.helpers import bytes_to_base64url
 from webauthn.helpers import parse_registration_credential_json
+from webauthn.helpers.cose import COSEAlgorithmIdentifier
 from webauthn.helpers.exceptions import WebAuthnException
 from webauthn.helpers.structs import AuthenticatorSelectionCriteria
 from webauthn.helpers.structs import PublicKeyCredentialDescriptor
@@ -32,6 +33,14 @@ from src.platform.ports.outbound.passkey_verifier import PasskeyOptions
 from src.platform.ports.outbound.passkey_verifier import VerifiedPasskeyRegistration
 
 PROMPT_TIMEOUT_MS = 120_000
+# The key algorithms a new passkey may use, in order of preference. They are
+# named here because the library's default changes between releases, and
+# with it what the authenticators are asked for.
+PASSKEY_ALGORITHMS = [
+    COSEAlgorithmIdentifier.EDDSA,
+    COSEAlgorithmIdentifier.ECDSA_SHA_256,
+    COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
+]
 
 
 def relying_party(domain: str) -> tuple[str, str]:
@@ -71,6 +80,7 @@ class WebAuthnVerifier:
             exclude_credentials=[
                 PublicKeyCredentialDescriptor(id=cid) for cid in exclude_credential_ids
             ],
+            supported_pub_key_algs=PASSKEY_ALGORITHMS,
         )
         return PasskeyOptions(
             options=json.loads(options_to_json(options)),
@@ -88,6 +98,7 @@ class WebAuthnVerifier:
                 expected_rp_id=self._rp_id,
                 expected_origin=self._origin,
                 require_user_verification=True,
+                supported_pub_key_algs=PASSKEY_ALGORITHMS,
             )
         except (WebAuthnException, ValueError, TypeError, KeyError) as exc:
             raise PasskeyRegistrationFailedError(

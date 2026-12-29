@@ -20,6 +20,7 @@ from src.platform.infrastructure.security import secret_box
 from src.platform.infrastructure.security.hashing import BcryptPasswordHasher
 from src.platform.infrastructure.security.opaque_secret import Sha256SecretHasher
 from src.platform.infrastructure.security.token import JwtTokenService
+from src.platform.infrastructure.security.webauthn import WebAuthnVerifier
 
 
 def test_session_token_round_trip_and_tamper() -> None:
@@ -40,6 +41,19 @@ def test_bridge_tokens_carry_their_scope() -> None:
     assert partial is not None and partial.scope == token_scope.TOTP_PENDING
     assert setup is not None and setup.scope == token_scope.TOTP_SETUP
     assert challenge is not None and challenge.chl == "abc" and challenge.sub is None
+
+
+def test_passkey_registration_offers_a_fixed_list_of_algorithms() -> None:
+    offered = WebAuthnVerifier("https://trips.example.com").registration_options(
+        site_name="Trips",
+        user_handle=b"handle",
+        account_name="anna@example.com",
+        display_name="Anna",
+        exclude_credential_ids=[],
+    )
+    assert offered.options["rp"]["id"] == "trips.example.com"
+    # EdDSA, ES256 and RS256, whatever the library's own default is.
+    assert [p["alg"] for p in offered.options["pubKeyCredParams"]] == [-8, -7, -257]
 
 
 def test_secret_box_round_trip_and_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
