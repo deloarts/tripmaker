@@ -8,6 +8,8 @@ The project starts from Cuisine 0.5.1 as its baseline. Changes made before that 
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-29
+
 ### Added
 
 - Trips planned day by day, with or without dates: every day shows where it is spent and what is planned on it. Dates follow from the nights at each place.
